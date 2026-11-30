@@ -1550,13 +1550,10 @@ class GSynchro:
             folder_var = self.folder_b
             folder_history = self.folder_b_history
 
-        initial_path = folder_var.get()
-        if not initial_path and folder_history:
-            initial_path = folder_history[0]["path"]
-
         remote_mode = (
             self.remote_mode_a.get() if panel_name == "A" else self.remote_mode_b.get()
         )
+
         if remote_mode:
             missing_ssh_fields = self._validate_ssh_panel(panel_name)
             if missing_ssh_fields:
@@ -1567,17 +1564,36 @@ class GSynchro:
                     + "\n".join(missing_ssh_fields),
                 )
                 return
+            ssh_config = self._get_ssh_config_for_panel(panel_name)
+            initial_path = self._find_matching_remote_path(folder_history, ssh_config)
             selected_path = self._browse_remote(
                 folder_var, f"Panel {panel_name}", initial_path
             )
             if selected_path:
                 self._populate_single_panel(panel_name, selected_path)
         else:
+            initial_path = folder_var.get()
+            if not initial_path and folder_history:
+                initial_path = folder_history[0]["path"]
             folder = filedialog.askdirectory(initialdir=initial_path)
             if folder:
                 self._update_panel_history(panel_name, folder_var, folder, None)
                 folder_var.set(folder)
                 self._populate_single_panel(panel_name, folder)
+
+    def _find_matching_remote_path(self, folder_history: list, ssh_config: dict | None) -> str | None:
+        """Find a history entry matching the current SSH configuration."""
+        if not ssh_config:
+            return None
+        current_host = ssh_config.get("host", "")
+        current_port = str(ssh_config.get("port", 22))
+        current_user = ssh_config.get("user", "")
+        for entry in folder_history:
+            if (entry.get("host") == current_host
+                and entry.get("port") == current_port
+                and entry.get("username") == current_user):
+                return entry["path"]
+        return None
 
     def _get_ssh_config_for_panel(self, panel: str) -> dict | None:
         """Get SSH configuration for the specified panel."""
@@ -1791,7 +1807,7 @@ class GSynchro:
                     raise ConnectionError(
                         "Failed to establish SSH connection for remote browsing."
                     )
-                current_path = initial_path or folder_var.get()
+                current_path = initial_path
                 if not current_path:
                     _stdin, stdout, _stderr = ssh_client.exec_command("pwd")
                     remote_path = stdout.read().decode().strip()
