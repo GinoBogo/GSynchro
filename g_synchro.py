@@ -2115,6 +2115,13 @@ class GSynchro:
         _, out, _ = ssh_client.exec_command(fallback_cmd)
         raw_lines = out.readlines()
 
+        # First pass: parse all entries into a normalized list so we can apply
+        # the same directory-pruning semantics as the local scanner. The local
+        # scanner (os.walk, topdown) removes an excluded directory before
+        # visiting its children, which means none of its descendants are ever
+        # added. A flat per-path filter cannot reproduce that on its own, so we
+        # track excluded directories and skip any path beneath one.
+        parsed_entries = []
         for line in raw_lines:
             line = line.strip()
             if not line:
@@ -2129,41 +2136,75 @@ class GSynchro:
                 size = parts[2] if len(parts) > 2 else "0"
                 mtime = parts[3] if len(parts) > 3 else "0"
 
-                if type_char == "d":
-                    filetype = "directory"
-                else:
-                    filetype = "regular file"
-
                 if not filepath.startswith(folder_path):
                     continue
-                rel_path = filepath[len(folder_path) :].lstrip("/")
-
-                if any(fnmatch.fnmatch(rel_path, r) for r in rules) or any(
-                    fnmatch.fnmatch(part, r)
-                    for r in rules
-                    for part in rel_path.split("/")
-                ):
+                rel_path = filepath[len(folder_path):].lstrip("/")
+                if not rel_path:
                     continue
 
-                if filetype == "directory":
-                    files[rel_path] = {"type": "dir", "full_path": filepath}
-                else:
-                    try:
-                        size_int = int(size)
-                    except ValueError:
-                        size_int = 0
-                    try:
-                        mtime_float = float(mtime)
-                    except ValueError:
-                        mtime_float = 0.0
-                    files[rel_path] = {
-                        "size": size_int,
-                        "modified": mtime_float,
-                        "full_path": filepath,
-                        "type": "file",
-                    }
+                parsed_entries.append((type_char, filepath, size, mtime, rel_path))
             except Exception as e:
                 self._log(f"Warning: Could not parse remote scan line '{line}': {e}")
+
+        # Process parents before children so excluded directories prune their
+        # entire subtree, mirroring os.walk(topdown=True).
+        parsed_entries.sort(key=lambda e: e[4].count("/"))
+
+        excluded_dirs = set()
+        for type_char, filepath, size, mtime, rel_path in parsed_entries:
+            path_parts = rel_path.split("/")
+            # If any ancestor directory was excluded, skip this entry entirely.
+            ancestor_excluded = False
+            for i in range(1, len(path_parts)):
+                ancestor = "/".join(path_parts[:i])
+                if ancestor in excluded_dirs:
+                    ancestor_excluded = True
+                    break
+            if ancestor_excluded:
+                continue
+
+            basename = path_parts[-1]
+            is_dir = type_char == "d"
+
+            # Apply the same exclusion rules as _scan_local.
+            excluded = False
+            if is_dir:
+                for r in rules:
+                    if r.endswith("/") and fnmatch.fnmatch(rel_path + "/", r):
+                        excluded = True
+                        break
+                    if fnmatch.fnmatch(rel_path, r):
+                        excluded = True
+                        break
+                    if not r.endswith("/") and fnmatch.fnmatch(basename, r):
+                        excluded = True
+                        break
+            else:
+                excluded = any(fnmatch.fnmatch(rel_path, r) for r in rules)
+
+            if excluded:
+                if is_dir:
+                    excluded_dirs.add(rel_path)
+                continue
+
+            if is_dir:
+                files[rel_path] = {"type": "dir", "full_path": filepath}
+            else:
+                try:
+                    size_int = int(size)
+                except ValueError:
+                    size_int = 0
+                try:
+                    mtime_float = float(mtime)
+                except ValueError:
+                    mtime_float = 0.0
+                files[rel_path] = {
+                    "size": size_int,
+                    "modified": mtime_float,
+                    "full_path": filepath,
+                    "type": "file",
+                }
+
         self._log(f"Remote folder scan ended for {folder_path}")
         return files
 
